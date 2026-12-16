@@ -1,0 +1,16 @@
+# Allow only source needed to build the manager. Never send secrets or local data.
+**
+!go.mod
+!go.sum
+!cmd/
+!cmd/**
+!internal/
+!internal/**
+!Dockerfile
+!.dockerignore
+# Keep accidental fixtures containing deployment secrets out of the context too.
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/testdata/**

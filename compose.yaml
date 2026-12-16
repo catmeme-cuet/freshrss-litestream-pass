@@ -1,0 +1,24 @@
+name: freshrss-litestream-pass
+
+services:
+  freshrss:
+    # 单实例本地构建示例；使用发布镜像时去掉 build 并替换 image。
+    build:
+      context: .
+    image: freshrss-litestream-pass:local
+    env_file:
+      - .env
+    ports:
+      # 默认只允许本机反向代理访问；PaaS 直接将流量送至 PORT。
+      - "127.0.0.1:${PORT:-8080}:${PORT:-8080}"
+    # Do not restart a fail-closed/integration-incomplete manager automatically.
+    restart: "no"
+    stop_grace_period: 90s
+    healthcheck:
+      # Docker 只有一种健康状态，使用 live，避免恢复失败时反复销毁现场。
+      test: ["CMD-SHELL", "curl --fail --silent --show-error --max-time 3 http://127.0.0.1:$${PORT:-8080}/health/live >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    # 故意不挂载任何卷。不可扩容、不可滚动部署；更新必须先停旧容器。
