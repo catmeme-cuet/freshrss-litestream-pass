@@ -1,6 +1,6 @@
 # freshrss-litestream-pass
 
-> **当前状态：实验性实现 / 不适合生产部署。** `cmd/freshrss-manager` 已接入 FreshRSS、Litestream、S3 配置归档、迁移/恢复、健康检查和进程生命周期，但尚未执行 Docker 构建、真实 S3 E2E、无卷冷启动或 PaaS 验收。不要将它作为真实数据的唯一副本，也不要直接部署到生产。
+> **当前状态：v1.0.0。** 已在 Debian 13、Docker 和单节点 Garage S3 上完成首次 FreshRSS Web 安装、Litestream 复制、配置归档和删除容器后的无卷冷启动恢复。该验证只覆盖单机 Garage 集成，不代表已验证 AWS S3、其他 S3 服务、长期负载、故障切换或生产级高可用。上线前请先用可丢弃数据完成自己的验收，不要将它作为数据的唯一副本。
 
 目标是以无持久卷的 FreshRSS 容器运行 SQLite，由 Litestream 复制到私有 S3 兼容存储，并由 Go 管理程序处理配置/扩展归档和冷启动恢复。详细决策、数据布局、风险和计划见 [`DESIGN.md`](DESIGN.md)。本项目不是 FreshRSS 官方项目。
 
@@ -9,7 +9,7 @@
 - FreshRSS 固定为官方 Debian 多架构镜像 `freshrss/freshrss:1.31.0`（当前锁定 manifest digest `sha256:31b0acfcb8e11600aa6ce697ff8d9d7ea620c85d766e5e764f487b433d20d066`）；Litestream 固定为 v0.5.21。
 - 计划支持 `linux/amd64` 和 `linux/arm64`。构建按目标架构下载 Litestream 官方 release，检查 `checksums.txt` 完整结构及唯一匹配项后再验 SHA-256；Go manager 通过 Go build stage 复制，不携带工具链。
 - 同一 S3 前缀只允许单写入实例。部署更新前先停旧容器，不得滚动/并行启动。
-- 目标同步周期 3 小时、配置检查周期 15 分钟；这不是 RPO 保证，S3 中断可能造成更长的数据损失窗口。
+- 默认 Litestream 同步周期为 3 小时、配置检查周期为 15 分钟；测试时为了缩短验证时间将周期临时调短。这些周期不是 RPO 保证，S3 中断或强制销毁可能扩大数据损失窗口。
 
 ## 配置和本地 compose
 
@@ -42,7 +42,7 @@ Litestream 副本与配置归档是两类独立对象；不要将普通 SQLite �
 go test ./...
 ```
 
-GitHub Actions 对 push/PR 执行 Go 测试；`release.yml` 仅在推送 `v*` tag 后尝试发布 GHCR `linux/amd64`、`linux/arm64` 镜像。Action 使用固定 commit SHA；发布权限仅 `contents: read` 和发布 job 的 `packages: write`，登录仅使用 `GITHUB_TOKEN`。镜像同时记录版本 tag、`sha-<commit>` tag 和不可变 digest；本说明不代表已验证发布成功。
+GitHub Actions 对 push/PR 执行 Go 测试；`release.yml` 在推送 `v*` tag 后构建并发布 GHCR `linux/amd64`、`linux/arm64` 镜像。Action 使用固定 commit SHA；发布权限仅 `contents: read` 和发布 job 的 `packages: write`，登录仅使用 `GITHUB_TOKEN`。镜像同时带有版本 tag、`sha-<commit>` tag 和不可变 digest。`v1.0.0` 的构建结果以对应 GitHub Actions run 和 GHCR digest 为准。
 
 Dockerfile 语法可用 Docker BuildKit 检查，例如：
 
@@ -50,14 +50,14 @@ Dockerfile 语法可用 Docker BuildKit 检查，例如：
 docker build --check .
 ```
 
-当前环境没有 Docker CLI，因此未运行该命令或实际镜像构建。仓库本地 Go 测试不应配置真实 S3；**未进行真实 S3 E2E、PaaS 部署、多架构容器启动、无卷冷启动或功能完整性验证**。不要以编译/静态检查代替这些验证，也不要把当前项目用于唯一数据副本。
+开发环境没有 Docker CLI；多架构镜像通过 GitHub Actions Buildx 构建。服务器集成测试使用专用 Garage bucket 和测试前缀，验证过安装、首次上传、容器删除后恢复、健康检查以及测试数据清理。**尚未使用外部 AWS S3/其他托管 S3 服务验证，也未做长时间压力、S3 断网/断电、任意时点恢复或高可用测试。** 不要把单机 Garage 或单台服务器上的副本视作异机备份。
 
 ## 当前限制
 
-- 未验证 Litestream v0.5.21 配置在容器中的实际行为，也未对真实 S3 兼容服务进行端到端验证。
-- 未执行 Docker 构建、双架构容器启动、无卷冷启动、Web 安装、迁移和 PaaS 部署验收。
+- 已在单节点 Garage S3 上验证 Litestream 上传和无卷恢复；尚未验证 AWS S3 或其他托管 S3 服务。
+- amd64/arm64 镜像由 Buildx workflow 成功构建并发布；服务器实测运行的是 amd64。尚未在 ARM 服务器做容器启动验收。
 - 安装模式要求受信任源 IP 和 `INSTALL_TOKEN`；PaaS 如果不能传递真实客户端 IP，安装会拒绝访问。安装 query token 可能被入口代理记录，安装完成后应立即清理。
-- SQLite 与配置归档分开提交，三小时同步只是目标值，不能承诺严格 RPO。强制销毁可能丢失尚未上传的数据。
+- SQLite 与配置归档分开提交，三小时同步只是目标值，不能承诺严格 RPO。强制销毁可能丢失尚未上传的数据。Garage 与 FreshRSS 同机时，服务器或磁盘损坏会同时影响数据库和副本。
 - 依赖固定的 FreshRSS 1.31.0 和 Litestream v0.5.21；恢复时拒绝不匹配的 FreshRSS 版本。
 
 部署步骤、FreshRSS 入口风险和验收范围见 [`docs/deployment.md`](docs/deployment.md)。中文设计文档记录的是目标和实现约定，真实部署前必须完成集成测试。
