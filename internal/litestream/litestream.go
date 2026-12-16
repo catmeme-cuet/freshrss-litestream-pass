@@ -87,7 +87,7 @@ func (r *Runner) Sync(ctx context.Context) error {
 	if r.Binary == "" {
 		r.Binary = "litestream"
 	}
-	cmd := exec.CommandContext(ctx, r.Binary, "sync", "-socket", "/var/run/litestream.sock", "-wait", r.DBPath)
+	cmd := exec.CommandContext(ctx, r.Binary, "sync", "-config", r.ConfigPath, "-socket", "/var/run/litestream.sock", "-wait", r.DBPath)
 	cmd.Env = append([]string{}, r.Env...)
 	return cmd.Run()
 }
