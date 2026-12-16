@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -268,6 +269,73 @@ func applyBaseURL(root, base string) error {
 	return nil
 }
 
+func copyTree(src, dst string) error {
+	return filepath.WalkDir(src, func(current string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(src, current)
+		if err != nil {
+			return err
+		}
+		target := dst
+		if rel != "." {
+			target = filepath.Join(dst, rel)
+		}
+		info, err := os.Lstat(current)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink in activation tree")
+		}
+		if info.IsDir() {
+			return os.MkdirAll(target, info.Mode().Perm())
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing special file in activation tree")
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+			return err
+		}
+		in, err := os.Open(current)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(out, in)
+		closeErr := out.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		return closeErr
+	})
+}
+
+// OverlayFS can return EXDEV when renaming an image-layer directory. Copy old
+// contents to a temporary backup, whiteout the lower-layer destination, then
+// rename the staged upper-layer tree into place while Apache is stopped.
+func replaceDirectory(src, dst, backup string) (bool, error) {
+	if _, err := os.Lstat(dst); err == nil {
+		if err := copyTree(dst, backup); err != nil {
+			return false, fmt.Errorf("preserve old %s: %w", dst, err)
+		}
+		if err := os.RemoveAll(dst); err != nil {
+			return false, fmt.Errorf("remove old %s: %w", dst, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if err := os.Rename(src, dst); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func activateRestore(src, user, restoredDB string) error {
 	if err := validateArchive(src, user); err != nil {
 		return err
@@ -294,37 +362,36 @@ func activateRestore(src, user, restoredDB string) error {
 	if err != nil {
 		return err
 	}
-	if err = os.Remove(rollback); err != nil {
-		return err
-	}
-	moved := make([]string, 0, 2)
+	defer os.RemoveAll(rollback)
+	activated := make([]string, 0, 2)
 	for _, name := range []string{"data", "extensions"} {
 		srcPath, dstPath := filepath.Join(src, name), filepath.Join(appRoot, name)
 		if _, err := os.Stat(srcPath); errors.Is(err, os.ErrNotExist) {
 			continue
-		}
-		if _, err := os.Lstat(dstPath); err == nil {
-			old := filepath.Join(rollback, name)
-			if err = os.MkdirAll(filepath.Dir(old), 0700); err != nil {
-				return err
-			}
-			if err = os.Rename(dstPath, old); err != nil {
-				return err
-			}
-			moved = append(moved, name)
-		} else if !errors.Is(err, os.ErrNotExist) {
+		} else if err != nil {
 			return err
 		}
-		if err = os.Rename(srcPath, dstPath); err != nil {
-			for i := len(moved) - 1; i >= 0; i-- {
-				movedName := moved[i]
-				_ = os.RemoveAll(filepath.Join(appRoot, movedName))
-				_ = os.Rename(filepath.Join(rollback, movedName), filepath.Join(appRoot, movedName))
+		backupPath := filepath.Join(rollback, name)
+		if err := os.MkdirAll(filepath.Dir(backupPath), 0700); err != nil {
+			return err
+		}
+		ok, err := replaceDirectory(srcPath, dstPath, backupPath)
+		if err != nil {
+			for i := len(activated) - 1; i >= 0; i-- {
+				name := activated[i]
+				dst := filepath.Join(appRoot, name)
+				_ = os.RemoveAll(dst)
+				backup := filepath.Join(rollback, name)
+				if _, statErr := os.Lstat(backup); statErr == nil {
+					_ = os.Rename(backup, dst)
+				}
 			}
 			return fmt.Errorf("activate %s: %w", name, err)
 		}
+		if ok {
+			activated = append(activated, name)
+		}
 	}
-	_ = os.RemoveAll(rollback)
 	return nil
 }
 
