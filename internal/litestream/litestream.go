@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -67,6 +68,7 @@ func Write(c config.Config, dbPath, path string) error {
 
 type Runner struct {
 	Binary, ConfigPath, DBPath string
+	SocketPath                 string
 	Env                        []string
 	Child                      *supervisor.Child
 	supervisor                 supervisor.Supervisor
@@ -87,7 +89,14 @@ func (r *Runner) Sync(ctx context.Context) error {
 	if r.Binary == "" {
 		r.Binary = "litestream"
 	}
-	cmd := exec.CommandContext(ctx, r.Binary, "sync", "-socket", "/var/run/litestream.sock", "-wait", r.DBPath)
+	socketPath := r.SocketPath
+	if socketPath == "" {
+		socketPath = "/var/run/litestream.sock"
+	}
+	if err := waitForSocket(ctx, socketPath); err != nil {
+		return fmt.Errorf("wait for Litestream control socket: %w", err)
+	}
+	cmd := exec.CommandContext(ctx, r.Binary, "sync", "-socket", socketPath, "-wait", r.DBPath)
 	cmd.Env = append([]string{}, r.Env...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -99,6 +108,23 @@ func (r *Runner) Sync(ctx context.Context) error {
 	}
 	return nil
 }
+func waitForSocket(ctx context.Context, path string) error {
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		conn, err := net.DialTimeout("unix", path, 100*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 func (r *Runner) Restore(ctx context.Context, out string) error {
 	if r.Binary == "" {
 		r.Binary = "litestream"

@@ -2,6 +2,7 @@ package litestream
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,8 +17,15 @@ func TestSyncUsesControlSocketAndDatabase(t *testing.T) {
 	if err := os.WriteFile(script, []byte(contents), 0700); err != nil {
 		t.Fatal(err)
 	}
+	socketPath := filepath.Join(directory, "litestream.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
 	runner := &Runner{
 		Binary:     script,
+		SocketPath: socketPath,
 		ConfigPath: filepath.Join(directory, "replica.yml"),
 		DBPath:     filepath.Join(directory, "db.sqlite"),
 		Env:        []string{"PATH=/usr/bin:/bin", "TEST_ARGUMENTS_FILE=" + argumentsFile},
@@ -29,7 +37,7 @@ func TestSyncUsesControlSocketAndDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "sync\n-socket\n/var/run/litestream.sock\n-wait\n" + runner.DBPath + "\n"
+	want := "sync\n-socket\n" + socketPath + "\n-wait\n" + runner.DBPath + "\n"
 	if strings.TrimSpace(string(arguments)) != strings.TrimSpace(want) {
 		t.Fatalf("unexpected Litestream arguments:\n%s", arguments)
 	}
