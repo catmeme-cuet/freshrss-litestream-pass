@@ -518,7 +518,7 @@ func activateTree(stage string) error {
 }
 
 func runMigrate(ctx context.Context, logger *slog.Logger, h *health.Server, c config.Config, store storage.Store, serveErr <-chan error) error {
-	work, err := os.MkdirTemp("", "freshrss-migrate-")
+	work, err := os.MkdirTemp(filepath.Dir(appRoot), "freshrss-migrate-")
 	if err != nil {
 		h.SetState(health.Maintenance)
 		return err
@@ -738,7 +738,7 @@ func runRestore(ctx context.Context, logger *slog.Logger, h *health.Server, c co
 		return fmt.Errorf("remote FreshRSS version %q is incompatible with image version %q", state.Marker.FreshRSSVersion, freshRSSVer)
 	}
 	user := state.Marker.User
-	work, err := os.MkdirTemp("", "freshrss-restore-")
+	work, err := os.MkdirTemp(filepath.Dir(appRoot), "freshrss-restore-")
 	if err != nil {
 		return err
 	}
