@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestSyncUsesConfiguredYAML(t *testing.T) {
+func TestSyncUsesControlSocketAndDatabase(t *testing.T) {
 	directory := t.TempDir()
 	argumentsFile := filepath.Join(directory, "arguments")
 	script := filepath.Join(directory, "litestream")
@@ -29,7 +29,7 @@ func TestSyncUsesConfiguredYAML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "sync\n-config\n" + runner.ConfigPath + "\n-socket\n/var/run/litestream.sock\n-wait\n" + runner.DBPath + "\n"
+	want := "sync\n-socket\n/var/run/litestream.sock\n-wait\n" + runner.DBPath + "\n"
 	if strings.TrimSpace(string(arguments)) != strings.TrimSpace(want) {
 		t.Fatalf("unexpected Litestream arguments:\n%s", arguments)
 	}

@@ -87,9 +87,17 @@ func (r *Runner) Sync(ctx context.Context) error {
 	if r.Binary == "" {
 		r.Binary = "litestream"
 	}
-	cmd := exec.CommandContext(ctx, r.Binary, "sync", "-config", r.ConfigPath, "-socket", "/var/run/litestream.sock", "-wait", r.DBPath)
+	cmd := exec.CommandContext(ctx, r.Binary, "sync", "-socket", "/var/run/litestream.sock", "-wait", r.DBPath)
 	cmd.Env = append([]string{}, r.Env...)
-	return cmd.Run()
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		detail := strings.TrimSpace(string(output))
+		if detail != "" {
+			return fmt.Errorf("litestream sync: %w: %s", err, detail)
+		}
+		return fmt.Errorf("litestream sync: %w", err)
+	}
+	return nil
 }
 func (r *Runner) Restore(ctx context.Context, out string) error {
 	if r.Binary == "" {
