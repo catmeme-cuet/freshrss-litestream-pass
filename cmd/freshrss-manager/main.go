@@ -316,22 +316,22 @@ func copyTree(src, dst string) error {
 	})
 }
 
-// OverlayFS can return EXDEV when renaming an image-layer directory. Copy old
-// contents to a temporary backup, whiteout the lower-layer destination, then
-// rename the staged upper-layer tree into place while Apache is stopped.
-func replaceDirectory(src, dst, backup string) (bool, error) {
+// OverlayFS 可能拒绝直接移动镜像层目录. 先完整复制旧目录, 再替换目标.
+// 返回值表示目标可能已变更, 复制失败时不能用不完整的备份覆盖原目录.
+func replaceDirectory(src, dst, backup string) (changed bool, err error) {
 	if _, err := os.Lstat(dst); err == nil {
 		if err := copyTree(dst, backup); err != nil {
 			return false, fmt.Errorf("preserve old %s: %w", dst, err)
 		}
+		changed = true
 		if err := os.RemoveAll(dst); err != nil {
-			return false, fmt.Errorf("remove old %s: %w", dst, err)
+			return true, fmt.Errorf("remove old %s: %w", dst, err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
 	if err := os.Rename(src, dst); err != nil {
-		return false, err
+		return changed, err
 	}
 	return true, nil
 }
@@ -350,49 +350,7 @@ func activateRestore(src, user, restoredDB string) error {
 	if err := os.Rename(restoredDB, stagingDB); err != nil {
 		return fmt.Errorf("stage restored database: %w", err)
 	}
-	for _, name := range []string{"data", "extensions"} {
-		srcPath := filepath.Join(src, name)
-		if _, err := os.Stat(srcPath); errors.Is(err, os.ErrNotExist) && name == "extensions" {
-			continue
-		} else if err != nil {
-			return fmt.Errorf("restored tree missing %s: %w", name, err)
-		}
-	}
-	rollback, err := os.MkdirTemp(filepath.Dir(appRoot), "freshrss-old-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(rollback)
-	activated := make([]string, 0, 2)
-	for _, name := range []string{"data", "extensions"} {
-		srcPath, dstPath := filepath.Join(src, name), filepath.Join(appRoot, name)
-		if _, err := os.Stat(srcPath); errors.Is(err, os.ErrNotExist) {
-			continue
-		} else if err != nil {
-			return err
-		}
-		backupPath := filepath.Join(rollback, name)
-		if err := os.MkdirAll(filepath.Dir(backupPath), 0700); err != nil {
-			return err
-		}
-		ok, err := replaceDirectory(srcPath, dstPath, backupPath)
-		if err != nil {
-			for i := len(activated) - 1; i >= 0; i-- {
-				name := activated[i]
-				dst := filepath.Join(appRoot, name)
-				_ = os.RemoveAll(dst)
-				backup := filepath.Join(rollback, name)
-				if _, statErr := os.Lstat(backup); statErr == nil {
-					_ = os.Rename(backup, dst)
-				}
-			}
-			return fmt.Errorf("activate %s: %w", name, err)
-		}
-		if ok {
-			activated = append(activated, name)
-		}
-	}
-	return nil
+	return activateTree(src)
 }
 
 func sqliteIntegrity(path string) error {
@@ -544,44 +502,65 @@ func fetchBootstrap(ctx context.Context, store storage.Store, dest string) error
 	return nil
 }
 
-func activateTree(stage string) error {
-	if _, err := os.Stat(filepath.Join(stage, "data")); err != nil {
-		return fmt.Errorf("bootstrap data missing: %w", err)
-	}
-	rollback, err := os.MkdirTemp(filepath.Dir(appRoot), "freshrss-old-")
-	if err != nil {
-		return err
-	}
-	if err = os.Remove(rollback); err != nil {
-		return err
-	}
-	moved := make([]string, 0, 2)
+func activateTree(stage string) error { return activateTreeAt(appRoot, stage) }
+
+// 迁移和冷启动共用替换流程. data 必须存在, 未提供 extensions 时保留原目录.
+func activateTreeAt(root, stage string) error {
+	var names []string
 	for _, name := range []string{"data", "extensions"} {
-		src, dst := filepath.Join(stage, name), filepath.Join(appRoot, name)
-		if _, err := os.Lstat(src); errors.Is(err, os.ErrNotExist) {
+		info, err := os.Lstat(filepath.Join(stage, name))
+		if name == "extensions" && errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("check staged %s: %w", name, err)
 		}
-		if _, err := os.Lstat(dst); err == nil {
-			old := filepath.Join(rollback, name)
-			if err = os.Rename(dst, old); err != nil {
-				return err
-			}
-			moved = append(moved, name)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
+		if !info.IsDir() {
+			return fmt.Errorf("staged %s must be a directory", name)
 		}
-		if err = os.Rename(src, dst); err != nil {
-			for _, oldName := range moved {
-				_ = os.Rename(filepath.Join(rollback, oldName), filepath.Join(appRoot, oldName))
+		names = append(names, name)
+	}
+	rollback, err := os.MkdirTemp(filepath.Dir(root), "freshrss-old-")
+	if err != nil {
+		return err
+	}
+	var changed []string
+	for _, name := range names {
+		modified, err := replaceDirectory(filepath.Join(stage, name), filepath.Join(root, name), filepath.Join(rollback, name))
+		if modified {
+			changed = append(changed, name)
+		}
+		if err != nil {
+			activationErr := fmt.Errorf("activate %s: %w", name, err)
+			if restoreErr := restoreActivatedTree(root, changed, rollback); restoreErr != nil {
+				return errors.Join(activationErr, fmt.Errorf("rollback incomplete, backups retained in %s: %w", rollback, restoreErr))
 			}
-			return fmt.Errorf("activate %s: %w", name, err)
+			return errors.Join(activationErr, os.RemoveAll(rollback))
 		}
 	}
-	_ = os.RemoveAll(rollback)
-	return nil
+	return os.RemoveAll(rollback)
+}
+
+// 逆序撤销已修改的目标. 仅原先不存在的目录没有备份.
+func restoreActivatedTree(root string, names []string, rollback string) error {
+	var result error
+	for i := len(names) - 1; i >= 0; i-- {
+		name := names[i]
+		dst, backup := filepath.Join(root, name), filepath.Join(rollback, name)
+		_, statErr := os.Lstat(backup)
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			result = errors.Join(result, statErr)
+			continue
+		}
+		if err := os.RemoveAll(dst); err != nil {
+			result = errors.Join(result, err)
+			continue
+		}
+		if statErr == nil {
+			result = errors.Join(result, os.Rename(backup, dst))
+		}
+	}
+	return result
 }
 
 func runMigrate(ctx context.Context, logger *slog.Logger, h *health.Server, c config.Config, store storage.Store, serveErr <-chan error) error {
