@@ -157,8 +157,7 @@ func Retry(ctx context.Context, retries int, delay time.Duration, fn func(contex
 	}
 }
 
-// CommitMarker is deliberately only callable after an explicit readback
-// verifier, and uses conditional creation: an existing marker is never replaced.
+// CommitMarker 先验证副本再创建标记. 不支持条件写的服务依赖前缀单写约束.
 func CommitMarker(ctx context.Context, s storage.Store, m Marker, verify func(context.Context) error) error {
 	if verify == nil {
 		return fmt.Errorf("readback verifier required")

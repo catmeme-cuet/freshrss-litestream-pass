@@ -1,6 +1,8 @@
 # freshrss-litestream-pass
 
-> **当前状态：v1.0.0。** 已在 Debian 13、Docker 和单节点 Garage S3 上完成首次 FreshRSS Web 安装、Litestream 复制、配置归档和删除容器后的无卷冷启动恢复。该验证只覆盖单机 Garage 集成，不代表已验证 AWS S3、其他 S3 服务、长期负载、故障切换或生产级高可用。上线前请先用可丢弃数据完成自己的验收，不要将它作为数据的唯一副本。
+> **v1.0.1** 修复迁移时的目录替换和部分 S3 服务拒绝条件写入的问题。B2 的降级路径通过本地 HTTP 模拟测试，尚未在真实 B2 桶中验证。
+
+此前的 `v0.1.0-alpha.6` 已在 Debian 13、Docker 和单节点 Garage S3 上完成首次 FreshRSS Web 安装、Litestream 复制、配置归档和删除容器后的无卷冷启动恢复。该验证只覆盖单机 Garage 集成，不代表已验证 AWS S3、其他 S3 服务、长期负载、故障切换或生产级高可用。上线前请先用可丢弃数据完成自己的验收，不要将它作为数据的唯一副本。
 
 目标是以无持久卷的 FreshRSS 容器运行 SQLite，由 Litestream 复制到私有 S3 兼容存储，并由 Go 管理程序处理配置/扩展归档和冷启动恢复。详细决策、数据布局、风险和计划见 [`DESIGN.md`](DESIGN.md)。本项目不是 FreshRSS 官方项目。
 
@@ -30,6 +32,8 @@ cp .env.example .env
 
 S3 Endpoint 填 HTTPS origin，不含桶名、路径、查询参数或凭据。`S3_PREFIX` 必须为当前实例专用非空前缀。`CRON_MIN=''` 可关闭官方抓取调度。
 
+管理程序写入初始化标记和配置归档时优先使用 `If-None-Match: *`。若 Backblaze B2 等服务返回 `NotImplemented` 或 HTTP 501，程序会调用 `HeadObject`，确认对象不存在后再执行普通 `PutObject`。需要允许查询对象。对象已存在或无权查询时停止写入。两次请求不具备原子性，请确保同一前缀只有一个写入者。此兼容逻辑不改变 Litestream 自身的请求。
+
 ## 迁移和恢复提示
 
 迁移前停止旧实例的 Web、Cron 和其他写入者，SQLite 必须用一致性备份（如 SQLite `.backup`）生成快照，不能热拷贝主库文件或删除 WAL。按 [`DESIGN.md` 第 5 节](DESIGN.md#5-启动与初始化) 的结构上传 `bootstrap/data/` 与 `bootstrap/extensions/`。登录、订阅、收藏及冷启动恢复验收后，再手动清理迁移源。
@@ -42,7 +46,7 @@ Litestream 副本与配置归档是两类独立对象；不要将普通 SQLite �
 go test ./...
 ```
 
-GitHub Actions 对 push/PR 执行 Go 测试；`release.yml` 在推送 `v*` tag 后构建并发布 GHCR `linux/amd64`、`linux/arm64` 镜像。Action 使用固定 commit SHA；发布权限仅 `contents: read` 和发布 job 的 `packages: write`，登录仅使用 `GITHUB_TOKEN`。镜像同时带有版本 tag、`sha-<commit>` tag 和不可变 digest。`v1.0.0` 的构建结果以对应 GitHub Actions run 和 GHCR digest 为准。
+GitHub Actions 对 push/PR 执行 Go 测试；`release.yml` 在推送 `v*` tag 后构建并发布 GHCR `linux/amd64`、`linux/arm64` 镜像。Action 使用固定 commit SHA；发布权限仅 `contents: read` 和发布 job 的 `packages: write`，登录仅使用 `GITHUB_TOKEN`。镜像同时带有版本 tag、`sha-<commit>` tag 和不可变 digest。`v1.0.1` 的构建结果以对应 GitHub Actions run 和 GHCR digest 为准。
 
 Dockerfile 语法可用 Docker BuildKit 检查，例如：
 

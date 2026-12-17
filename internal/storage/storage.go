@@ -30,6 +30,7 @@ type Store interface {
 }
 type API interface {
 	ListObjectsV2(context.Context, *s3.ListObjectsV2Input, ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
+	HeadObject(context.Context, *s3.HeadObjectInput, ...func(*s3.Options)) (*s3.HeadObjectOutput, error)
 	GetObject(context.Context, *s3.GetObjectInput, ...func(*s3.Options)) (*s3.GetObjectOutput, error)
 	PutObject(context.Context, *s3.PutObjectInput, ...func(*s3.Options)) (*s3.PutObjectOutput, error)
 	DeleteObject(context.Context, *s3.DeleteObjectInput, ...func(*s3.Options)) (*s3.DeleteObjectOutput, error)
@@ -120,15 +121,70 @@ func (s *S3) Create(ctx context.Context, rel string, b []byte) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.Client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(s.Bucket), Key: aws.String(key), Body: bytes.NewReader(b), IfNoneMatch: aws.String("*")})
-	if err != nil {
-		var api smithy.APIError
-		if errors.As(err, &api) && (api.ErrorCode() == "PreconditionFailed" || api.ErrorCode() == "ConditionalRequestConflict") {
-			return ErrAlreadyExists
+	put := func(condition *string) error {
+		// 首次请求可能已读完 Body, 降级写入时需要重新创建 reader.
+		_, err := s.Client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(s.Bucket), Key: aws.String(key),
+			Body: bytes.NewReader(b), IfNoneMatch: condition,
+		})
+		return err
+	}
+	err = put(aws.String("*"))
+	if err == nil {
+		return nil
+	}
+	var api smithy.APIError
+	var code string
+	if errors.As(err, &api) {
+		code = api.ErrorCode()
+	}
+	status := httpStatus(err)
+	if code == "PreconditionFailed" || code == "ConditionalRequestConflict" || status == http.StatusPreconditionFailed {
+		return ErrAlreadyExists
+	}
+	if code != "NotImplemented" && status != http.StatusNotImplemented {
+		return err
+	}
+
+	// B2 等服务可能拒绝条件写. HEAD 与 PUT 之间存在竞态, 同一前缀必须只有一个写入者.
+	_, err = s.Client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(s.Bucket), Key: aws.String(key)})
+	if err == nil {
+		return ErrAlreadyExists
+	}
+	if !isMissingObject(err) {
+		return fmt.Errorf("check object before unconditional put: %w", err)
+	}
+	return put(nil)
+}
+
+// 兼容 SDK 包装的 HTTP 错误, 包括没有 XML 错误体的响应.
+func httpStatus(err error) int {
+	var response interface{ HTTPStatusCode() int }
+	if errors.As(err, &response) {
+		return response.HTTPStatusCode()
+	}
+	return 0
+}
+
+// HEAD 只有明确返回对象缺失时才能继续, 不把权限错误或桶缺失视作对象缺失.
+func isMissingObject(err error) bool {
+	status := httpStatus(err)
+	if status != 0 && status != http.StatusNotFound {
+		return false
+	}
+	var api smithy.APIError
+	if errors.As(err, &api) {
+		switch api.ErrorCode() {
+		case "NoSuchKey", "NotFound":
+			return true
+		case "", "UnknownError", "Not Found":
+		default:
+			return false
 		}
 	}
-	return err
+	return status == http.StatusNotFound
 }
+
 func (s *S3) Delete(ctx context.Context, rel string) error {
 	// bootstrap, imports, initialized.json and litestream are NEVER deleted here.
 	if !strings.HasPrefix(rel, "backups/") || strings.Count(rel, "/") != 1 || (!strings.HasSuffix(rel, ".json") && !strings.HasSuffix(rel, ".tar.gz")) {
